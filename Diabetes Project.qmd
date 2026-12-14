@@ -1,0 +1,638 @@
+---
+title: "Bayes Project"
+format: html
+editor: visual
+---
+
+```{r}
+library(tidyverse)
+library(dplyr)
+library(ggplot2)
+library(stringr)
+library(tidyr)
+library(posterior)
+
+#library(rstanarm)
+#install.packages("brms")
+library(brms)
+library(loo)
+
+diabetes_raw <- read.csv("C:/Users/kcluv/OneDrive/Documents/Loyola/2026 Fall/STAT360/Homework/Project/Dataset of Diabetes.csv")
+```
+
+Clean Data
+
+```{r}
+diabetes_clean <- diabetes_raw %>%
+  mutate(
+    CLASS = factor(
+      str_trim(CLASS),
+      levels = c("N", "P", "Y"),
+      ordered = TRUE
+    ),
+    Gender = factor(
+      str_to_upper(str_trim(Gender)) # Change f to F
+    )
+  ) %>%
+  select(-ID, -No_Pation)
+
+# Cholesterol = 0 - one person, change 0 to NA
+diabetes_clean <- diabetes_clean %>%
+  mutate(
+    Chol = ifelse(Chol == 0, NA, Chol)
+  )
+
+# Check
+nrow(diabetes_clean)
+colSums(is.na(diabetes_clean))
+table(diabetes_clean$CLASS)
+table(diabetes_clean$Gender)
+levels(diabetes_clean$CLASS)
+prop.table(table(diabetes_clean$CLASS)) * 100
+
+summary(diabetes_clean)
+```
+
+Check HbA1c to class to see if I have the filters correct
+
+```{r}
+diabetes_clean %>%
+  mutate(
+    HbA1c_group = case_when(
+      HbA1c < 5.7 ~ "Normal",
+      HbA1c < 6.5 ~ "Prediabetes",
+      HbA1c >= 6.5 ~ "Diabetes"
+    )
+  ) %>%
+  count(CLASS, HbA1c_group) %>%
+  pivot_wider(
+    names_from = HbA1c_group,
+    values_from = n,
+    values_fill = 0
+  )
+# 103 N, 53 P, and 761 Y match
+# 83 patients do not match, why? Hard coding mistake? Change?
+
+diabetes_clean %>%
+  group_by(CLASS) %>%
+  summarise(
+    n = n(),
+    mean_HbA1c = mean(HbA1c),
+    median_HbA1c = median(HbA1c),
+    min_HbA1c = min(HbA1c),
+    max_HbA1c = max(HbA1c)
+  )
+```
+
+Update the classes based on HbA1c
+
+```{r}
+diabetes_clean <- diabetes_clean %>%
+  mutate(
+    CLASS_original = CLASS,
+    CLASS = case_when(
+      HbA1c < 5.7 ~ "N",
+      HbA1c < 6.5 ~ "P",
+      HbA1c >= 6.5 ~ "Y",
+      TRUE ~ NA_character_
+    ),
+    CLASS = factor(
+      CLASS,
+      levels = c("N", "P", "Y"),
+      ordered = TRUE
+    )
+  )
+table(diabetes_clean$CLASS_original,
+      diabetes_clean$CLASS)
+
+table(diabetes_clean$CLASS)
+# Cleaning worked!
+```
+
+Histogram
+
+```{r}
+diabetes_clean %>%
+  select(AGE, Urea, Cr, HbA1c, Chol,
+         TG, HDL, LDL, VLDL, BMI) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Variable",
+    values_to = "Value"
+  ) %>%
+  ggplot(aes(x = Value)) +
+  geom_histogram(bins = 30, fill = "steelblue",
+                 color = "white") +
+  facet_wrap(~Variable, scales = "free") +
+  theme_minimal() +
+  labs(
+    title = "Distributions of Diabetes Dataset Variables",
+    x = "Value",
+    y = "Frequency"
+  )
+```
+
+Log the right skewed variables to make closer to a normal distribution
+
+```{r}
+diabetes_clean <- diabetes_clean %>%
+  mutate(
+    log_Urea = log(Urea),
+    log_Cr = log(Cr),
+    log_TG = log(TG),
+    log_HDL = log(HDL),
+    log_VLDL = log(VLDL)
+  )
+
+diabetes_clean %>%
+  select(log_Urea, log_Cr, log_TG,
+         log_HDL, log_VLDL) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Variable",
+    values_to = "Value"
+  ) %>%
+  ggplot(aes(x = Value)) +
+  geom_histogram(
+    bins = 30,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  facet_wrap(~Variable, scales = "free") +
+  theme_minimal() +
+  labs(
+    title = "Distributions After Log Transformation",
+    x = "Log-transformed value",
+    y = "Frequency"
+  )
+```
+
+Boxplot
+
+```{r}
+diabetes_clean %>%
+  select(
+    CLASS, AGE, BMI, Chol, LDL,
+    log_Urea, log_Cr, log_TG,
+    log_HDL, log_VLDL
+  ) %>%
+  pivot_longer(
+    cols = -CLASS,
+    names_to = "Variable",
+    values_to = "Value"
+  ) %>%
+  ggplot(aes(x = CLASS, y = Value, fill = CLASS)) +
+  geom_boxplot() +
+  facet_wrap(~Variable, scales = "free") +
+  theme_minimal() +
+  labs(
+    title = "Predictor Distributions by Clinical Classification",
+    x = "Clinical Classification",
+    y = "Value"
+  )
+```
+
+Correlation:
+
+```{r}
+predictors <- diabetes_clean %>%
+  select(
+    AGE, BMI, Chol, LDL,
+    log_Urea, log_Cr, log_TG,
+    log_HDL, log_VLDL
+  )
+
+cor_matrix <- cor(
+  predictors,
+  use = "pairwise.complete.obs"
+)
+
+round(cor_matrix, 2)
+```
+
+Standardize - just in case
+
+```{r}
+diabetes_model <- diabetes_clean %>%
+  mutate(
+    z_AGE = as.numeric(scale(AGE)),
+    z_BMI = as.numeric(scale(BMI)),
+    z_Chol = as.numeric(scale(Chol)),
+    z_LDL = as.numeric(scale(LDL)),
+    z_log_Urea = as.numeric(scale(log_Urea)),
+    z_log_Cr = as.numeric(scale(log_Cr)),
+    z_log_TG = as.numeric(scale(log_TG)),
+    z_log_HDL = as.numeric(scale(log_HDL)),
+    z_log_VLDL = as.numeric(scale(log_VLDL))
+  ) %>%
+  select(
+    CLASS, Gender,
+    z_AGE, z_BMI, z_Chol, z_LDL,
+    z_log_Urea, z_log_Cr,
+    z_log_TG, z_log_HDL, z_log_VLDL
+  )
+summary(diabetes_model)
+colSums(is.na(diabetes_model))
+
+diabetes_model <- diabetes_model %>%
+  drop_na()
+
+nrow(diabetes_model)
+colSums(is.na(diabetes_model))
+```
+
+### Prior
+
+Model 1
+
+BRMS
+
+```{r}
+default_prior(
+  CLASS ~ z_AGE + Gender + z_BMI,
+  data = diabetes_model,
+  family = cumulative(link = "logit")
+)
+```
+
+Priors
+
+```{r}
+diabetes_priors <- c(
+  set_prior("normal(0, 1)", class = "b"),
+  set_prior("student_t(3, 0, 2.5)", class = "Intercept")
+)
+```
+
+Fit
+
+```{r}
+diabetes_brms1 <- brm(
+  CLASS ~ z_AGE + Gender + z_BMI,
+  data = diabetes_model,
+  family = cumulative(link = "logit"),
+  prior = diabetes_priors,
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  cores = 4,
+  seed = 123
+)
+```
+
+Posterior Summary
+
+```{r}
+summary(diabetes_brms1)
+rhat(diabetes_brms1)
+neff_ratio(diabetes_brms1)
+```
+
+Trace Plot
+
+```{r}
+plot(diabetes_brms1)
+```
+
+Posterior Distribution
+
+```{r}
+posterior_summary(diabetes_brms1)
+```
+
+Posterior predictive check
+
+```{r}
+pp_check(diabetes_brms1, type = "bars", ndraws = 100)
+```
+
+Verify
+
+```{r}
+table(diabetes_model$CLASS)
+prop.table(table(diabetes_model$CLASS))
+levels(diabetes_model$CLASS)
+```
+
+Model 2
+
+```{r}
+diabetes_brms2 <- brm(
+  CLASS ~ z_AGE + Gender + z_BMI +
+    z_Chol + z_LDL +
+    z_log_Urea + z_log_Cr +
+    z_log_TG + z_log_HDL + z_log_VLDL,
+  data = diabetes_model,
+  family = cumulative(link = "logit"),
+  prior = diabetes_priors,
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  cores = 4,
+  seed = 123
+)
+```
+
+```{r}
+summary(diabetes_brms2)
+rhat(diabetes_brms2)
+neff_ratio(diabetes_brms2)
+```
+
+Trace plot
+
+```{r}
+plot(diabetes_brms2)
+```
+
+Posterior predictive check
+
+```{r}
+pp_check(diabetes_brms2, type = "bars", ndraws = 100)
+```
+
+Posterior predictive category proportions
+
+```{r}
+yrep1 <- posterior_predict(diabetes_brms1, ndraws = 1000)
+yrep2 <- posterior_predict(diabetes_brms2, ndraws = 1000)
+
+observed_props <- prop.table(table(diabetes_model$CLASS))
+
+predicted_props <- function(yrep) {
+  apply(yrep, 1, function(x) {
+    prop.table(table(factor(x, levels = c(1, 2, 3))))
+  }) %>%
+    t()
+}
+
+pred1 <- predicted_props(yrep1)
+pred2 <- predicted_props(yrep2)
+
+ppc_summary <- function(pred, observed) {
+  data.frame(
+    Category = c("N", "P", "Y"),
+    Observed = as.numeric(observed),
+    Predicted_Mean = colMeans(pred),
+    Lower_95 = apply(pred, 2, quantile, 0.025),
+    Upper_95 = apply(pred, 2, quantile, 0.975)
+  )
+}
+
+ppc_summary(pred1, observed_props)
+ppc_summary(pred2, observed_props)
+```
+
+Observed and Predicted Mean for models 1 and 2 are very close.
+
+Posterior Dist
+
+```{r}
+posterior_summary(diabetes_brms2)
+```
+
+Model Comparision
+
+```{r}
+loo_model1 <- loo(diabetes_brms1)
+loo_model2 <- loo(diabetes_brms2)
+
+loo_compare(loo_model1, loo_model2)
+```
+
+Plot
+
+```{r}
+plot(loo_model2)
+```
+
+Pareto diagnostics
+
+```{r}
+pareto_k_table(loo_model1)
+pareto_k_table(loo_model2)
+
+loo_model1$estimates
+loo_model2$estimates
+```
+
+LOO approximation is reliable for all observations under the usual diagnostic threshold. We do not have problematic observations that require special treatment based on Pareto k.
+
+Posterior Results
+
+```{r}
+model2_results <- as_draws_df(diabetes_brms2) %>%
+  summarise(
+    across(
+      c(b_z_AGE, b_GenderM, b_z_BMI,
+        b_z_Chol, b_z_LDL,
+        b_z_log_Urea, b_z_log_Cr,
+        b_z_log_TG, b_z_log_HDL,
+        b_z_log_VLDL),
+      list(
+        Estimate = mean,
+        Lower = ~quantile(.x, 0.025),
+        Upper = ~quantile(.x, 0.975)
+      )
+    )
+  )
+
+model2_results
+```
+
+### Odds Ratio
+
+Model 1
+
+```{r}
+model1_draws <- as_draws_df(diabetes_brms1)
+
+model1_or <- model1_draws %>%
+  summarise(
+    across(
+      c(b_z_AGE, b_GenderM, b_z_BMI),
+      list(
+        OR = ~mean(exp(.x)),
+        Lower = ~quantile(exp(.x), 0.025),
+        Upper = ~quantile(exp(.x), 0.975)
+      )
+    )
+  ) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = c("Predictor", ".value"),
+    names_pattern = "(.*)_(OR|Lower|Upper)"
+  )
+
+model1_or
+```
+
+Model 2
+
+```{r}
+model2_or <- as_draws_df(diabetes_brms2) %>%
+  summarise(
+    across(
+      c(b_z_AGE, b_GenderM, b_z_BMI,
+        b_z_Chol, b_z_LDL,
+        b_z_log_Urea, b_z_log_Cr,
+        b_z_log_TG, b_z_log_HDL,
+        b_z_log_VLDL),
+      list(
+        OR = ~mean(exp(.x)),
+        Lower = ~quantile(exp(.x), 0.025),
+        Upper = ~quantile(exp(.x), 0.975)
+      ),
+      .names = "{.col}_{.fn}"
+    )
+  ) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = c("Predictor", ".value"),
+    names_pattern = "(b_.*)_(OR|Lower|Upper)"
+  )
+
+model2_or
+```
+
+Prior Sensitivity Analysis
+
+Regression Coefficients: Current prior: N(0,1) Alternative prior: N(0,2)
+
+Cutpoints: Current prior: t(3,0,2.5) Alternative prior: t(3,0,2.5)
+
+```{r}
+diabetes_priors_sensitivity <- c(
+  set_prior("normal(0, 2)", class = "b"),
+  set_prior("student_t(3, 0, 2.5)", class = "Intercept")
+)
+diabetes_priors_sensitivity
+```
+
+Refit Model 1 w/alternate prior
+
+```{r}
+diabetes_brms1_sensitivity <- brm(
+  CLASS ~ z_AGE + Gender + z_BMI,
+  data = diabetes_model,
+  family = cumulative(link = "logit"),
+  prior = diabetes_priors_sensitivity,
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  cores = 4,
+  seed = 456
+)
+```
+
+Refit Model 2 w/alternate prior
+
+```{r}
+diabetes_brms2_sensitivity <- brm(
+  CLASS ~ z_AGE + Gender + z_BMI +
+    z_Chol + z_LDL +
+    z_log_Urea + z_log_Cr +
+    z_log_TG + z_log_HDL + z_log_VLDL,
+  data = diabetes_model,
+  family = cumulative(link = "logit"),
+  prior = diabetes_priors_sensitivity,
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  cores = 4,
+  seed = 456
+)
+```
+
+Summary
+
+```{r}
+summary(diabetes_brms1_sensitivity)
+summary(diabetes_brms2_sensitivity)
+```
+
+Hypothesis testing:
+
+```{r}
+# Function to calculate directional posterior probabilities
+get_directional_probs <- function(model, parameters) {
+  
+  draws <- as_draws_df(model)
+  
+  tibble(
+    Parameter = parameters,
+    P_positive = vapply(
+      parameters,
+      function(p) mean(draws[[p]] > 0),
+      numeric(1)
+    )
+  ) %>%
+    mutate(
+      P_negative = 1 - P_positive
+    )
+}
+```
+
+Model 1:
+
+```{r}
+model1_hypothesis <- get_directional_probs(
+  diabetes_brms1,
+  c("b_z_AGE", "b_GenderM", "b_z_BMI")
+)
+
+model1_hypothesis
+```
+
+Model 2
+
+```{r}
+model2_hypothesis <- get_directional_probs(
+  diabetes_brms2,
+  c(
+    "b_z_AGE", "b_GenderM", "b_z_BMI",
+    "b_z_Chol", "b_z_LDL",
+    "b_z_log_Urea", "b_z_log_Cr",
+    "b_z_log_TG", "b_z_log_HDL", "b_z_log_VLDL"
+  )
+)
+
+model2_hypothesis
+```
+
+Example: Model 2 - Age
+
+$P(\beta_{\text{Age}}>0\mid \text{data})$
+
+```{r}
+model2_hypothesis <- as_draws_df(diabetes_brms2) %>%
+  summarise(
+    across(
+      c(b_z_AGE, b_GenderM, b_z_BMI,
+        b_z_Chol, b_z_LDL,
+        b_z_log_Urea, b_z_log_Cr,
+        b_z_log_TG, b_z_log_HDL,
+        b_z_log_VLDL),
+      list(
+        Pr_positive = ~mean(.x > 0),
+        Pr_negative = ~mean(.x < 0)
+      ),
+      .names = "{.col}_{.fn}"
+    )
+  ) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = c("Predictor", ".value"),
+    names_pattern = "(b_.*)_(Pr_positive|Pr_negative)"
+  )
+
+model2_hypothesis
+```
+
+To check
+
+- $(P(\beta_j>0\mid data)>0.975)$: strong posterior evidence of a positive association; age, cholesterol, log TG, log VLDL
+
+- $(P(\beta_j<0\mid data)>0.975)$: strong posterior evidence of a negative association; none
+
+- Neither probability exceeds 0.975: insufficient posterior evidence for a clear direction under this decision rule; GenderM, LDL, log Urea, log Cr, log HDL
