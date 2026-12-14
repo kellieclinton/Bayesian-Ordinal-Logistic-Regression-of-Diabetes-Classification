@@ -1,0 +1,1 @@
+# Bayesian-Ordinal-Logistic-Regression-of-Diabetes-Classification
